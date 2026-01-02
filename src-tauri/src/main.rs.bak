@@ -1,0 +1,542 @@
+// Prevents additional console window on Windows in release
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod music;
+
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use tauri::State;
+
+// ============================================================================
+// Global State
+// ============================================================================
+
+struct AppState {
+    music_config: Mutex<music::MusicConfig>,
+}
+
+// ============================================================================
+// Phase 1: Basic Commands for Testing
+// ============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PingResponse {
+    message: String,
+    timestamp: u64,
+}
+
+/// Simple ping command to test Rust ↔ Frontend communication
+#[tauri::command]
+fn ping(message: String) -> Result<PingResponse, String> {
+    println!("Received ping from frontend: {}", message);
+    
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    
+    Ok(PingResponse {
+        message: format!("Pong! Backend received: '{}'", message),
+        timestamp,
+    })
+}
+
+/// Get system information for display
+#[tauri::command]
+fn get_system_info() -> Result<SystemInfo, String> {
+    Ok(SystemInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct SystemInfo {
+    os: String,
+    arch: String,
+    version: String,
+}
+
+// ============================================================================
+// Phase 3: Music Search & Download Commands
+// ============================================================================
+
+/// Search for tracks on Spotify and YouTube
+#[tauri::command]
+fn search_tracks(
+    query: String,
+    state: State<'_, AppState>
+) -> Result<Vec<music::SearchResult>, String> {
+    // Lock and do blocking operation synchronously (Tauri handles async for us)
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    let mut all_results = Vec::new();
+    
+    // Search Spotify (10 results)
+    if let Ok(spotify_results) = music::search_spotify(&query, 10, &mut config) {
+        all_results.extend(spotify_results);
+    }
+    
+    // Search YouTube (10 results)
+    if let Ok(youtube_results) = music::search_youtube(&query, 10) {
+        all_results.extend(youtube_results);
+    }
+    
+    if all_results.is_empty() {
+        return Err("No results found".to_string());
+    }
+    
+    Ok(all_results)
+}
+
+/// Authenticate with Spotify (opens browser)
+#[tauri::command]
+fn authenticate_spotify(
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    // Lock and do blocking operation synchronously
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::get_valid_spotify_token(&mut config)?;
+    Ok("✅ Connected to Spotify!".to_string())
+}
+
+/// Check if user is authenticated with Spotify
+#[tauri::command]
+fn check_spotify_auth(
+    state: State<'_, AppState>
+) -> Result<bool, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    Ok(config.spotify_token.is_some())
+}
+
+#[derive(Deserialize)]
+struct DownloadRequest {
+    url: String,
+    directory: String,
+}
+
+/// Download a track (Phase 3: returns mock success, Phase 4: actual download)
+#[tauri::command]
+fn download_track(
+    request: DownloadRequest,
+    _state: State<'_, AppState>
+) -> Result<String, String> {
+    // For Phase 3, we'll return a mock success message
+    // In Phase 4, we'll integrate the actual download logic from src/main.rs
+    println!("Download requested: {} -> {}", request.url, request.directory);
+    Ok(format!("✓ Download started: {}", request.url))
+}
+
+/// Open file dialog to select download directory
+#[tauri::command]
+fn select_download_directory() -> Result<String, String> {
+    use tauri::api::dialog::blocking::FileDialogBuilder;
+    
+    let folder = FileDialogBuilder::new()
+        .set_title("Select Download Directory")
+        .pick_folder();
+    
+    match folder {
+        Some(path) => Ok(path.to_string_lossy().to_string()),
+        None => Err("No directory selected".to_string()),
+    }
+}
+
+// ============================================================================
+// Phase 4: User Profile & Settings
+// ============================================================================
+
+/// Get Spotify user profile
+#[tauri::command]
+fn get_user_profile(
+    state: State<'_, AppState>
+) -> Result<music::UserProfile, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::get_user_profile(&mut config)
+}
+
+/// Get current quality setting
+#[tauri::command]
+fn get_quality(
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    let quality = if config.quality.is_empty() {
+        "high".to_string()
+    } else {
+        config.quality.clone()
+    };
+    
+    Ok(quality)
+}
+
+/// Set quality preference
+#[tauri::command]
+fn set_quality(
+    quality: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    if quality != "high" && quality != "lossless" {
+        return Err("Invalid quality. Must be 'high' or 'lossless'".to_string());
+    }
+    
+    config.quality = quality.clone();
+    
+    // Save config to disk
+    music::save_config(&config)?;
+    
+    Ok(format!("Quality set to: {}", quality))
+}
+
+/// Get download directory
+#[tauri::command]
+fn get_download_directory(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    // Return saved directory or default Music folder
+    let dir = config.last_directory.clone()
+        .unwrap_or_else(|| {
+            dirs::audio_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".to_string())
+        });
+    
+    Ok(dir)
+}
+
+/// Set download directory (opens folder picker)
+#[tauri::command]
+fn set_download_directory(state: State<'_, AppState>) -> Result<String, String> {
+    use tauri::api::dialog::blocking::FileDialogBuilder;
+    
+    let folder = FileDialogBuilder::new()
+        .set_title("Select Download Location")
+        .pick_folder();
+    
+    match folder {
+        Some(path) => {
+            let path_str = path.to_string_lossy().to_string();
+            
+            let mut config = state.music_config.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            
+            config.last_directory = Some(path_str.clone());
+            music::save_config(&config)?;
+            
+            Ok(path_str)
+        },
+        None => Err("No directory selected".to_string()),
+    }
+}
+
+// ============================================================================
+// Phase 4: Library Management Commands
+// ============================================================================
+
+/// Get all downloaded tracks
+#[tauri::command]
+fn get_library_tracks(state: State<'_, AppState>) -> Result<Vec<music::DownloadedTrack>, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    Ok(music::get_downloaded_tracks(&config))
+}
+
+/// Download track and add to library
+#[tauri::command]
+fn download_and_add_to_library(
+    search_result: music::SearchResult,
+    download_dir: String,
+    state: State<'_, AppState>
+) -> Result<music::DownloadedTrack, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::download_track_to_library(&mut config, &search_result, &download_dir)
+}
+
+/// Download track using default/last used directory (for playlist downloads)
+#[tauri::command]
+fn download_track_quick(
+    search_result: music::SearchResult,
+    state: State<'_, AppState>
+) -> Result<music::DownloadedTrack, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    // Use last directory or default to user's Music folder
+    let download_dir = config.last_directory.clone()
+        .unwrap_or_else(|| {
+            dirs::audio_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".to_string())
+        });
+    
+    music::download_track_to_library(&mut config, &search_result, &download_dir)
+}
+
+/// Remove track from library
+#[tauri::command]
+fn remove_from_library(
+    track_id: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::remove_downloaded_track(&mut config, &track_id)?;
+    Ok("Track removed from library".to_string())
+}
+
+// ============================================================================
+// Phase 4: Streaming Commands
+// ============================================================================
+
+/// Stream a track from search results
+#[tauri::command]
+fn stream_track(
+    url: String,
+    source: String,
+) -> Result<String, String> {
+    music::stream_track(&url, &source)?;
+    Ok("Playing track...".to_string())
+}
+
+/// Stream a downloaded track from library
+#[tauri::command]
+fn stream_downloaded_track(
+    track: music::DownloadedTrack,
+) -> Result<String, String> {
+    music::stream_downloaded_track(&track)?;
+    Ok("Playing track...".to_string())
+}
+
+// ============================================================================
+// Phase 4: Playlist Management Commands
+// ============================================================================
+
+/// Get all playlists
+#[tauri::command]
+fn get_playlists(state: State<'_, AppState>) -> Result<Vec<music::Playlist>, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    Ok(music::get_playlists(&config))
+}
+
+/// Response struct for playlist with tracks
+#[derive(serde::Serialize)]
+struct PlaylistWithTracks {
+    playlist: music::Playlist,
+    downloaded_tracks: Vec<music::DownloadedTrack>,
+    imported_tracks: Vec<music::SearchResult>,
+}
+
+/// Get playlist with its tracks (both downloaded and imported)
+#[tauri::command]
+fn get_playlist_with_tracks(
+    playlist_id: String,
+    state: State<'_, AppState>
+) -> Result<PlaylistWithTracks, String> {
+    let config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    let playlist = music::get_playlist(&config, &playlist_id)?;
+    let downloaded_tracks = music::get_playlist_tracks(&config, &playlist_id)?;
+    let imported_tracks = playlist.imported_tracks.clone();
+    
+    Ok(PlaylistWithTracks {
+        playlist,
+        downloaded_tracks,
+        imported_tracks,
+    })
+}
+
+/// Create new playlist
+#[tauri::command]
+fn create_playlist(
+    name: String,
+    state: State<'_, AppState>
+) -> Result<music::Playlist, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::create_playlist(&mut config, name)
+}
+
+/// Rename playlist
+#[tauri::command]
+fn rename_playlist(
+    playlist_id: String,
+    new_name: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::rename_playlist(&mut config, &playlist_id, new_name)?;
+    Ok("Playlist renamed".to_string())
+}
+
+/// Delete playlist
+#[tauri::command]
+fn delete_playlist(
+    playlist_id: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::delete_playlist(&mut config, &playlist_id)?;
+    Ok("Playlist deleted".to_string())
+}
+
+/// Add track to playlist
+#[tauri::command]
+fn add_to_playlist(
+    playlist_id: String,
+    track_id: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::add_track_to_playlist(&mut config, &playlist_id, &track_id)?;
+    Ok("Track added to playlist".to_string())
+}
+
+/// Remove track from playlist
+#[tauri::command]
+fn remove_from_playlist(
+    playlist_id: String,
+    track_id: String,
+    state: State<'_, AppState>
+) -> Result<String, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::remove_track_from_playlist(&mut config, &playlist_id, &track_id)?;
+    Ok("Track removed from playlist".to_string())
+}
+
+// ============================================================================
+// Phase 4: Spotify Import Commands
+// ============================================================================
+
+/// Get user's Spotify playlists
+#[tauri::command]
+fn get_spotify_playlists(state: State<'_, AppState>) -> Result<Vec<music::SpotifyPlaylistInfo>, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::get_spotify_playlists(&mut config)
+}
+
+/// Get tracks from a Spotify playlist
+#[tauri::command]
+fn get_spotify_playlist_tracks(
+    playlist_id: String,
+    state: State<'_, AppState>
+) -> Result<Vec<music::SearchResult>, String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::get_spotify_playlist_tracks(&mut config, &playlist_id)
+}
+
+/// Import a Spotify playlist (saves tracks as metadata without downloading)
+#[tauri::command]
+fn import_spotify_playlist(
+    playlist_name: String,
+    tracks: Vec<music::SearchResult>,
+    cover_url: Option<String>,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::import_spotify_playlist(&mut config, &playlist_name, tracks, cover_url)
+}
+
+/// Remove an imported track from a playlist
+#[tauri::command]
+fn remove_imported_track_from_playlist(
+    playlist_id: String,
+    track_index: usize,
+    state: State<'_, AppState>
+) -> Result<(), String> {
+    let mut config = state.music_config.lock()
+        .unwrap_or_else(|e| e.into_inner());
+    
+    music::remove_imported_track_from_playlist(&mut config, &playlist_id, track_index)
+}
+
+// ============================================================================
+// Main Application Entry
+// ============================================================================
+
+fn main() {
+    // Load config from disk
+    let config = music::load_config();
+    
+    tauri::Builder::default()
+        .manage(AppState {
+            music_config: Mutex::new(config),
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Phase 1 commands
+            ping,
+            get_system_info,
+            // Phase 3 commands
+            search_tracks,
+            authenticate_spotify,
+            check_spotify_auth,
+            download_track,
+            select_download_directory,
+            // Phase 4 commands - Settings & Profile
+            get_user_profile,
+            get_quality,
+            set_quality,
+            get_download_directory,
+            set_download_directory,
+            // Phase 4 commands - Library
+            get_library_tracks,
+            download_and_add_to_library,
+            download_track_quick,
+            remove_from_library,
+            // Phase 4 commands - Playlists
+            get_playlists,
+            get_playlist_with_tracks,
+            create_playlist,
+            rename_playlist,
+            delete_playlist,
+            add_to_playlist,
+            remove_from_playlist,
+            // Phase 4 commands - Spotify Import
+            get_spotify_playlists,
+            get_spotify_playlist_tracks,
+            import_spotify_playlist,
+            remove_imported_track_from_playlist,
+            // Phase 4 commands - Streaming
+            stream_track,
+            stream_downloaded_track,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

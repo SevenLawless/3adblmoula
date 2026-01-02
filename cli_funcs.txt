@@ -1,0 +1,90 @@
+// ============================================================================
+// CLI Functions (STEP 2 - Headless Mode)
+// ============================================================================
+
+/// Resolve a track URL via song.link
+pub fn resolve_url(url: &str) -> Result<SearchResult, String> {
+    let encoded = urlencoding::encode(url);
+    let api_url = format!("https://api.song.link/v1-alpha.1/links?url={}", encoded);
+    
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+    
+    let response = client.get(&api_url)
+        .send()
+        .map_err(|e| format!("song.link request failed: {}", e))?;
+    
+    if !response.status().is_success() {
+        return Err(format!("song.link API error: {}", response.status()));
+    }
+    
+    let song_link: SongLinkResponse = response.json()
+        .map_err(|e| format!("Failed to parse: {}", e))?;
+    
+    let platform_url = song_link.links_by_platform.get("spotify")
+        .or_else(|| song_link.links_by_platform.get("youtube"))
+        .map(|p| p.url.clone())
+        .unwrap_or_else(|| url.to_string());
+    
+    Ok(SearchResult {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: "Resolved Track".to_string(),
+        artist: "Unknown".to_string(),
+        album: None, duration: None, thumbnail: None,
+        source: detect_source(url),
+        url: platform_url,
+    })
+}
+
+/// Download a track
+pub fn download_track(metadata: &SearchResult, _quality: &str, output: Option<PathBuf>) -> Result<PathBuf, String> {
+    let config = load_config();
+    let output_dir = output.unwrap_or_else(|| config.last_directory.clone());
+    std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
+    let track = download_track_to_library(&metadata.url, &metadata.source)?;
+    Ok(PathBuf::from(&track.file_path))
+}
+
+/// Resolve playlist
+pub fn resolve_playlist(url: &str) -> Result<Vec<SearchResult>, String> {
+    let source = detect_source(url);
+    match source.as_str() {
+        "youtube" => fetch_yt_playlist(url),
+        _ => Err(format!("Playlist not supported for: {}", source))
+    }
+}
+
+/// Play local track
+pub fn play_local_track(track_id: &str) -> Result<PathBuf, String> {
+    let config = load_config();
+    let track = config.downloaded_tracks.iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| format!("Track not found: {}", track_id))?;
+    let path = PathBuf::from(&track.file_path);
+    if !path.exists() { return Err(format!("File not found: {}", track.file_path)); }
+    opener::open(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn detect_source(url: &str) -> String {
+    if url.contains("spotify.com") { "spotify".to_string() }
+    else if url.contains("youtube.com") || url.contains("youtu.be") { "youtube".to_string() }
+    else { "unknown".to_string() }
+}
+
+fn fetch_yt_playlist(url: &str) -> Result<Vec<SearchResult>, String> {
+    let ytdlp = find_executable("yt-dlp").ok_or("yt-dlp not found")?;
+    let output = Command::new(&ytdlp).args(["--flat-playlist", "-J", url]).output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err("Failed to fetch playlist".to_string()); }
+    #[derive(Deserialize)] struct Pl { entries: Vec<En> }
+    #[derive(Deserialize)] struct En { id: String, title: Option<String>, channel: Option<String> }
+    let pl: Pl = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    Ok(pl.entries.iter().map(|e| SearchResult {
+        id: e.id.clone(), title: e.title.clone().unwrap_or_default(),
+        artist: e.channel.clone().unwrap_or_default(), album: None, duration: None,
+        thumbnail: Some(format!("https://img.youtube.com/vi/{}/mqdefault.jpg", e.id)),
+        source: "youtube".to_string(), url: format!("https://www.youtube.com/watch?v={}", e.id),
+    }).collect())
+}
